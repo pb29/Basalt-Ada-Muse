@@ -173,7 +173,7 @@ assert.equal(lp.msgs[1].error, "boom");
 assert.equal(chatSearchText({ results: [{ path: "a.md", heading: "H", snippet: "s" }] }), "a.md#H\ns");
 assert.match(chatSearchText({ results: [] }), /No matching/);
 assert.match(chatLiveState("Live server state", { config_path: "/c/basalt.json", config: { version: 2, models: [{ model: "m", kv: "fp8" }] }, command_line: ["--config", "/c/basalt.json"] }),
-  /^Live server state\n\nConfig file \/c\/basalt.json, as written:\n\{\n  "version": 2,\n  "models": \[[\s\S]*"kv": "fp8"[\s\S]*\n\nCommand line: --config \/c\/basalt.json$/);
+  /^Live server state\n\nConfig file \/c\/basalt.json, as written:\n\{"version":2,"models":\[\{"model":"m","kv":"fp8"\}\]\}\n\nCommand line: --config \/c\/basalt.json$/);
 assert.equal(chatLiveState("S", { command_line: ["--model", "/m/a b.gguf", "--kv", "int8"] }), 'S\n\nStarted without a config file.\n\nCommand line: --model "/m/a b.gguf" --kv int8');
 assert.match(chatLiveState("S", { error: "HTTP 401" }), /not available \(HTTP 401\)/);
 

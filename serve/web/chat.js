@@ -292,7 +292,7 @@ function chatLiveState(snapshot, cfg) {
   cfg = cfg || {};
   const word = w => /[\s"']/.test(w) ? JSON.stringify(w) : w;
   const cli = Array.isArray(cfg.command_line) ? `Command line: ${cfg.command_line.length ? cfg.command_line.map(w => word(String(w))).join(" ") : "(no flags)"}` : "";
-  const c = cfg.config && typeof cfg.config === "object" ? `Config file${chatTxt(cfg.config_path) ? ` ${cfg.config_path}` : ""}, as written:\n${JSON.stringify(cfg.config, null, 2)}`
+  const c = cfg.config && typeof cfg.config === "object" ? `Config file${chatTxt(cfg.config_path) ? ` ${cfg.config_path}` : ""}, as written:\n${JSON.stringify(cfg.config)}`
     : cli ? "Started without a config file." : `Server settings: not available (${chatTxt(cfg.error) || "unknown"})`;
   return [snapshot, c, cli].filter(Boolean).join("\n\n");
 }
