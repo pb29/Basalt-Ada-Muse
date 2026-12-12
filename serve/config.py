@@ -204,6 +204,47 @@ def read_config(path: str) -> dict:
     return raw
 
 
+SECRET_WORDS = frozenset({"key", "apikey", "token", "secret", "password", "passwd"})
+
+
+def secret_name(name) -> bool:
+    """A setting whose name may hold a secret (api-key, key, token, password, in any spelling): never shown."""
+    words = re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", str(name)).lower())
+    return not SECRET_WORDS.isdisjoint(words)
+
+
+def without_secrets(value):
+    """`value` with every field whose name may hold a secret dropped, at any depth."""
+    if isinstance(value, dict):
+        return {k: without_secrets(v) for k, v in value.items() if not secret_name(k)}
+    if isinstance(value, list):
+        return [without_secrets(v) for v in value]
+    return value
+
+
+def words_without_secrets(words: list[str]) -> list[str]:
+    """Command-line words with every flag whose name may hold a secret dropped, and its value with it."""
+    out, i = [], 0
+    while i < len(words):
+        flag, eq, _ = words[i].partition("=")
+        if flag.startswith("-") and secret_name(flag.lstrip("-")):
+            i += 1 if eq or i + 1 == len(words) or words[i + 1].startswith("--") else 2
+            continue
+        out.append(words[i])
+        i += 1
+    return out
+
+
+def settings_view(config: str | None, cli: list[str]) -> dict:
+    """What the server was started with, for the console chat (/api/salty/config): the --config file as written and
+    the command line as typed, with no secret in either."""
+    view = {"command_line": words_without_secrets(cli)}
+    if config:
+        view["config_path"] = os.path.abspath(config)
+        view["config"] = without_secrets(read_config(config))
+    return view
+
+
 def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
     """A --config JSON file {"version": 2, "server": {...}, "engine": {...}, "models": [{...}]}. `server` holds what the
     whole server shares; `engine` what applies to every model that takes it; each entry of `models` names one model, and
