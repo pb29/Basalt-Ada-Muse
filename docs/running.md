@@ -7,6 +7,10 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 The page is up at once and the model loads behind it. The top bar reads the model name and its state in one line (`· Ready`, `· 42%` while it loads, `· Offline`); choosing a model in the picker loads it, and each model's row there has a power icon to load or unload it and a sleep icon to sleep or wake it; a refused load or unload shows its error in the bar. `/health` and `/metrics`
 show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM, an n-gram table kept in RAM with `ple-io ram`). With [`--health-loading 503`](configuration/index.md), `/health` answers 503 with `progress`, `message` and `Retry-After` while a load runs, for a proxy in front that takes any 200 as ready. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
+A start refused for its settings (a KV floor, the context or the slots do not fit) exits with code 78, and the server does not
+retry it: the same flags would be refused again. Any other failed start of a later load (a load from the picker, a swap, a
+restart after the engine died) is retried after 15 s: once with several models configured, twice with one.
+
 ## Concurrent requests
 
 A model of several slots runs one request at a time unless `--max-running N` (config `"max-running"`) asks for more, up to its most
