@@ -101,11 +101,11 @@ __device__ __forceinline__ float ue8m0_f(unsigned u) {
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
 
-__global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ blk_off) {
+template <int BT> __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ blk_off) {
     __shared__ int32_t bs[1024];
     const int j = threadIdx.x;
     const int cnt = j < n ? bounds[j + 1] - bounds[j] : 0;
-    bs[j] = (cnt + kBT - 1) / kBT;
+    bs[j] = (cnt + BT - 1) / BT;
     __syncthreads();
     for (int o = 1; o < (int) blockDim.x; o <<= 1) {
         const int32_t v = j >= o ? bs[j - o] : 0;
@@ -607,8 +607,19 @@ void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
     }
     int p2 = 1;
     while (p2 < n) p2 <<= 1;
-    plan_blocks_kernel<<<1, p2, 0, (cudaStream_t) stream>>>(bounds, n, blk_off);
+    plan_blocks_kernel<kBT><<<1, p2, 0, (cudaStream_t) stream>>>(bounds, n, blk_off);
     ck("plan_blocks");
+}
+
+void plan_blocks_w4(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
+    if (n <= 0 || n > 1024) {
+        basalt::log::error("basalt", "prefill mxfp8: plan_blocks_w4 n=%d", n);
+        std::exit(1);
+    }
+    int p2 = 1;
+    while (p2 < n) p2 <<= 1;
+    plan_blocks_kernel<kBlockTokensW4><<<1, p2, 0, (cudaStream_t) stream>>>(bounds, n, blk_off);
+    ck("plan_blocks_w4");
 }
 
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
