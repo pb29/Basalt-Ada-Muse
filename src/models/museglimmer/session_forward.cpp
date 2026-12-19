@@ -3,7 +3,11 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/row_norm.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -87,7 +91,8 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.q = a.q + (size_t) r0 * qd;
         g.pos = a.pos + r0;
         g.gate = a.gate + (size_t) r0 * a.ld_gate;
-        g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
+        if (a.act) g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
+        if (a.act_f32) g.act_f32 = a.act_f32 + (size_t) r0 * qd;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
@@ -116,6 +121,7 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16).
 void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
+    if (m_.pack().native) return body_native(rows, head, full_keys, logits, tree);
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
@@ -136,6 +142,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
 constexpr int64_t kWarmKeys = 8192;
 
 void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
+    if (m_.pack().native) return layers_native(x, l0, l1, rows, full_keys, st, tree);
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
@@ -190,6 +197,92 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
             else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
+        }
+    }
+}
+
+// A native pack's matrix product over the q8_1 image already quantized into x.q8: column r's `m.rows` values land at
+// y + r * m.rows — the row-major layout every reader here expects (Prep, Attn, softcap_rows).
+void Session::nmmvq(const Mat& m, float* y, int rows, cudaStream_t st) {
+    bk::native_mmvq(m.type, m.w, x_->q8, y, (int) m.K, (int) m.rows, rows, st);
+}
+
+// The native pack's embedding and head over `rows` rows: the gathered rows' weightless RMS (llama.cpp norms inpL before
+// the layers), layer 0's attention input from them, the layers, then the head over the last `head` rows into `logits`.
+void Session::body_native(int rows, int head, int64_t full_keys, float* logits, bool tree) {
+    Shared& x = *x_;
+    const int E = g_.n_embd;
+    bk::PdlScope pdl(true, true);
+    const Mat& em = m_.embedding();
+    bk::iq_embed_rows(em.type, em.w, bk::iq_row_bytes(em.type, E), x.io, rows, E, x.tmp, stream_);
+    kernels::rms_norm_rows(x.tmp, nullptr, x.x, (int64_t) rows, (int64_t) E, g_.rms_eps, stream_);
+    bk::rms_norm_rows(x.x, m_.layer(0).attn_norm, rows, E, g_.rms_eps, x.xn, stream_);
+    layers_native(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
+    if (head <= 0) return;
+    const Mat& hm = m_.head();
+    bk::native_quantize_q8_1(x.xn + (size_t) (rows - head) * E, x.q8, E, head, stream_);
+    nmmvq(hm, x.hraw, head, stream_);
+    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+}
+
+// The native pack's layers: the same arithmetic as layers(), with each projection a GGML matrix against one q8_1 image of
+// the fp32 residual state — x.xn carries a layer's attention input (the previous ffn_end's output), x.tmp the MLP's.
+void Session::layers_native(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
+    const int E = g_.n_embd;
+    const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd;
+    // the four attention projections' outputs in x.qg's contiguous slices — [R][qd] q and gate, [R][kd] k and v — each
+    // product writing column r at its slice + r * its rows (Prep's ldq/ldk/ldv and Attn's ld_gate read them apart)
+    float* buf_q = x.qg;
+    float* buf_gate = x.qg + (size_t) x.R * qd;
+    float* buf_k = x.qg + 2 * (size_t) x.R * qd;
+    float* buf_v = x.qg + 2 * (size_t) x.R * qd + (size_t) x.R * kd;
+    const int32_t* pos = x.io + x.R;
+    for (int l = l0; l < l1; ++l) {   // a layer starts with its attention input in x.xn, fp32
+        const LayerWeights& w = m_.layer(l);
+        const LayerShape& s = w.sh;
+        bk::native_quantize_q8_1(x.xn, x.q8, E, rows, st);
+        nmmvq(w.nq, buf_q, rows, st);
+        nmmvq(w.ngate, buf_gate, rows, st);
+        nmmvq(w.nk, buf_k, rows, st);
+        nmmvq(w.nv, buf_v, rows, st);
+        Prep p;
+        p.q = buf_q, p.k = buf_k, p.v = buf_v, p.ldq = qd, p.ldk = kd, p.ldv = kd;
+        p.pos = pos;
+        p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
+        p.sh = s;
+        p.kv_type = m_.kv_type();
+        p.q_out = x.qp;
+        p.kv = kv_segs(l);
+        p.tree = tree ? x.tree : nullptr;
+        p.warm_keys = kWarmKeys;
+        attn_prep(p, rows, st);
+        Attn a;
+        a.q = x.qp, a.pos = pos, a.gate = buf_gate, a.ld_gate = qd, a.sh = s, a.kv_type = m_.kv_type();
+        a.kv = p.kv;
+        a.max_keys = s.window > 0 ? s.window : full_keys;
+        a.scratch = x.attn_scr;
+        a.act_f32 = x.act_f32;
+        a.tree = p.tree;
+        attn_rows(a, qd, rows, st);
+        bk::native_quantize_q8_1(x.act_f32, x.q8, qd, rows, st);
+        nmmvq(w.o, x.tmp, rows, st);
+        // the post-attention norm and residual in fp32, then the MLP's input norm into x.tmp (add_norm has read it)
+        add_norm(x.x, x.tmp, w.post_attn, g_.post_eps, rows, E, st);
+        bk::rms_norm_rows(x.x, w.ffn_norm, rows, E, g_.rms_eps, x.tmp, st);
+        // the MLP: gate and up against one image, their SwiGLU quantized straight into the down product's input
+        bk::native_quantize_q8_1(x.tmp, x.q8, E, rows, st);
+        nmmvq(w.gate, x.ng, rows, st);
+        nmmvq(w.up, x.nu, rows, st);
+        bk::native_swiglu_quantize_q8_1(x.ng, x.nu, x.q8, g_.n_ff, rows, st);
+        nmmvq(w.down, x.mlp, rows, st);
+        FfnEnd fe;
+        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+        fe.next_w = l + 1 < g_.n_layers ? m_.layer(l + 1).attn_norm : m_.output_norm();
+        fe.xn = x.xn;   // the next layer's attention input in fp32 — the final layer's: the head's
+        ffn_end(fe, rows, E, st);
+        for (int j = 0; j < kTaps; ++j) {   // a native pack runs on one card and holds no drafter
+            if (kTapLayers[j] != l) continue;
+            drafter_tap(j, x.x, rows);
         }
     }
 }

@@ -3,9 +3,13 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
@@ -35,23 +39,30 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g) {
+void PromptPath::layout(Carve& c, const Geometry& g, bool native) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     io_ = c.take<int32_t>(2 * C);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
-    a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
-    gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
+    if (!native) {   // the NVFP4 route's activations and its cuBLAS workspace; a native pack never runs them
+        a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+        gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
+        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+    }
     wb_ = c.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);   // the drafter's matrices (its fc blocks [E][E] the largest)
-    blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
     zero_ = c.take<float>(1);
+    if (native) {
+        nq8_ = c.take<uint8_t>(basalt::prefill::mmq::q8_bytes((int64_t) C, (int64_t) std::max({E, qd, F})));
+        ng_ = c.take<float>(C * F), nu_ = c.take<float>(C * F);   // the MLP's gate and up rows, fp32
+        nbounds_ = c.take<int32_t>(2), niota_ = c.take<int32_t>((int64_t) C + 128);   // the bounds and MMQ's row map
+    }
     if (g.draft.layers > 0) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
 }
 
-uint64_t PromptPath::bytes(const Geometry& g) {
+uint64_t PromptPath::bytes(const Geometry& g, bool native) {
     PromptPath p;
     Carve c;
-    p.layout(c, g);
+    p.layout(c, g, native);
     return c.at;
 }
 
@@ -122,8 +133,9 @@ void PromptPath::park() {
 
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
+    const bool native = m_->pack().native;
     Carve c;
-    layout(c, m_->geo());
+    layout(c, m_->geo(), native);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -131,8 +143,13 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo());
+    layout(c, m_->geo(), native);
     cudaMemset(zero_, 0, sizeof(float));
+    last_bounds_ = -1;   // the fresh nbounds_ holds nothing yet
+    if (native) {
+        if (!mmq_own_) mmq_own_ = std::make_unique<basalt::prefill::mmq::Context>();
+        basalt::prefill::mmq::iota(niota_, (int64_t) kChunk + 128, nullptr);   // MMQ's identity row map (its tile reads on)
+    }
     return true;
 }
 
@@ -165,7 +182,11 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     const Mat& em = m.embedding();
-    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    if (m.pack().native) {   // the GGUF rows gathered to tmp, then their weightless RMS — llama.cpp's embd_norm (body_native's order)
+        bk::iq_embed_rows(em.type, em.w, bk::iq_row_bytes(em.type, g.n_embd), io_, rows, g.n_embd, tmp_, st);
+        kernels::rms_norm_rows(tmp_, nullptr, x_, (int64_t) rows, (int64_t) g.n_embd, g.rms_eps, st);
+    } else
+        embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
@@ -189,8 +210,139 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
 }
 
+// [native] one product's row bounds {0, rows} on the card — cached: a chunk's rows run every layer's products.
+void PromptPath::set_bounds(int rows, cudaStream_t st) {
+    if (last_bounds_ == rows) return;
+    const int32_t b[2] = {0, rows};
+    cudaMemcpyAsync(nbounds_, b, sizeof(b), cudaMemcpyHostToDevice, st);
+    last_bounds_ = rows;
+}
+
+// [native] the q8_1 image of x ([rows][cols], contiguous) for weights of `type`: the image's scale layout follows the
+// weight type's kernel, so a product quantizes against its own matrix's type (the i-quants and Q4_K read it apart).
+void PromptPath::nquant(const float* x, int type, int64_t cols, int rows, cudaStream_t st) {
+    basalt::prefill::mmq::quantize(x, nullptr, nq8_, type, cols, cols, rows, st);
+}
+
+// [native] y [rows][ld] = the image in nq8() times w through MMQ (the weights stay quantized on int8 tensor cores);
+// its tiles readied at the shape's first product.
+void PromptPath::nproduct(const Mat& w, float* y, int64_t ld, int rows, cudaStream_t st) {
+    if (rows <= 0) return;
+    const std::pair<int, int64_t> shape{w.type, w.rows};
+    if (std::find(mmq_loaded_.begin(), mmq_loaded_.end(), shape) == mmq_loaded_.end()) {
+        if (!basalt::prefill::mmq::fits(w.type, w.rows))
+            throw std::runtime_error("museglimmer prompt: no MMQ tile fits type " + std::to_string(w.type) + " with " +
+                                     std::to_string(w.rows) + " rows on this card");
+        basalt::prefill::mmq::load(w.type, w.rows);
+        mmq_loaded_.emplace_back(shape);
+    }
+    set_bounds(rows, st);
+    basalt::prefill::mmq::Product p;
+    p.w = w.w;
+    p.type = w.type;
+    p.w_rows = w.rows;
+    p.w_cols = w.K;
+    p.expert_bytes = basalt::prefill::mmq::matrix_bytes(w.type, w.rows, w.K);
+    p.n = 1;
+    p.xq = nq8_;
+    p.bounds = nbounds_;
+    p.ids = niota_;
+    p.total_rows = rows;
+    p.max_rows = rows;
+    p.dst = y;
+    p.ld_dst = ld;
+    mmq_own_->run(p, st);
+}
+
+void PromptPath::pace_begin(int l, int rows, bool paced, cudaStream_t st) {
+    if (!paced || l % 4 != 0) return;
+    const int i = l / 4;
+    if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
+    model::beside_take(((int64_t) rows * std::min(4, m_->geo().n_layers - l) + m_->geo().n_layers - 1) / m_->geo().n_layers);
+}
+
+void PromptPath::pace_end(int l, int l1, bool paced, cudaStream_t st) {
+    if (paced && (l % 4 == 3 || l + 1 == l1)) cudaEventRecord(pace_[(l / 4) % 2], st);
+}
+
+// A native pack's chunk: forward()'s arithmetic over the GGML matrices — every product against one q8_1 image of fp32
+// rows. The attention's four projections run apart into qg_'s contiguous slices (decode's layout: [C][qd] q and gate,
+// [C][kd] k and v; Prep and AttnPrompt read them by their strides), the MLP's gate and up apart, their SwiGLU quantized
+// straight into the down product's input. The image is re-quantized only when a product's weight type or its source rows
+// change under it (the generation counts those changes).
+void PromptPath::forward_native(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
+                                cudaStream_t st, bool paced) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const int E = g.n_embd;
+    const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, F = g.n_ff;
+    float* buf_q = qg_;
+    float* buf_gate = qg_ + (size_t) kChunk * qd;
+    float* buf_k = qg_ + 2 * (size_t) kChunk * qd;
+    float* buf_v = buf_k + (size_t) kChunk * kd;
+    // the image's state: its source, type and width, against a generation bumped wherever rows it read change under it
+    const float* img_src = nullptr;
+    int img_type = -1, img_cols = 0, img_gen = 0, have_gen = -1;
+    auto nq_img = [&](const float* x, int type, int64_t cols) {
+        if (x == img_src && type == img_type && cols == img_cols && have_gen == img_gen) return;
+        nquant(x, type, cols, rows, st);
+        img_src = x, img_type = type, img_cols = cols, have_gen = img_gen;
+    };
+    // a layer's attention input: the residual normed into tmp_ (the o product rewrites it once read)
+    const auto attn_input = [&](int l) {
+        bk::rms_norm_rows(x_, m.layer(l).attn_norm, rows, E, g.rms_eps, tmp_, st);
+        ++img_gen;
+    };
+    if (l0 == 0) attn_input(0);
+    for (int l = l0; l < l1; ++l) {
+        pace_begin(l, rows, paced, st);
+        const LayerWeights& w = m.layer(l);
+        const LayerShape& s = w.sh;
+        nq_img(tmp_, w.nq.type, E);
+        nproduct(w.nq, buf_q, qd, rows, st);
+        nq_img(tmp_, w.ngate.type, E);
+        nproduct(w.ngate, buf_gate, qd, rows, st);
+        nq_img(tmp_, w.nk.type, E);
+        nproduct(w.nk, buf_k, kd, rows, st);
+        nq_img(tmp_, w.nv.type, E);
+        nproduct(w.nv, buf_v, kd, rows, st);
+        Prep p;
+        p.q = buf_q, p.k = buf_k, p.v = buf_v, p.ldq = qd, p.ldk = kd, p.ldv = kd, p.pos = pos;
+        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.kv_type();
+        p.q_out = qp_;
+        p.kv.c[0] = caches[(size_t) l];
+        attn_prep(p, rows, st);
+        AttnPrompt a;
+        a.q = qp_, a.pos0 = pos0, a.gate = buf_gate, a.ld_gate = qd, a.sh = s, a.kv_type = m.kv_type(), a.kv = caches[(size_t) l];
+        a.out = att_;
+        attn_prompt(a, rows, st);
+        nq_img(att_, w.o.type, qd);
+        nproduct(w.o, tmp_, E, rows, st);
+        add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+        // the MLP: the residual normed into tmp_ (add_norm has read it), gate and up against one image, their SwiGLU
+        // quantized straight into the down product's input — plain silu, unclamped (the model's activation)
+        bk::rms_norm_rows(x_, w.ffn_norm, rows, E, g.rms_eps, tmp_, st);
+        ++img_gen;
+        nq_img(tmp_, w.gate.type, E);
+        nproduct(w.gate, ng_, F, rows, st);
+        nq_img(tmp_, w.up.type, E);
+        nproduct(w.up, nu_, F, rows, st);
+        basalt::prefill::mmq::swiglu_clamped_quantize(ng_, nu_, nq8_, w.down.type, rows, F, 0.f, st, nullptr, /*exact_exp=*/true);
+        ++img_gen;   // the image now holds the SwiGLU's rows, not tmp_'s
+        nproduct(w.down, mlp_, E, rows, st);
+        FfnEnd fe;
+        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+        ffn_end(fe, rows, E, st);
+        if (l + 1 < g.n_layers) attn_input(l + 1);
+        for (int j = 0; j < kTaps; ++j)
+            if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        pace_end(l, l1, paced, st);
+    }
+}
+
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
                          cudaStream_t st, bool paced) {
+    if (m_->pack().native) return forward_native(l0, l1, rows, pos0, pos, caches, st, paced);
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
@@ -198,13 +350,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
     if (l0 == 0) attn_input(0);
-    constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
-        if (paced && l % kSlice == 0) {
-            const int i = l / kSlice;
-            if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
-            model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
-        }
+        pace_begin(l, rows, paced, st);
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
         // the attention's products W4A4: their inputs (the normed residual, from the layer before; the gated attention)
@@ -234,7 +381,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (l + 1 < g.n_layers) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
-        if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+        pace_end(l, l1, paced, st);
     }
 }
 

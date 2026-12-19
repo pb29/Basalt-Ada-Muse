@@ -950,12 +950,6 @@ def main():
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
             return
-        if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
-            if a.drafter or a.head:
-                ap.error("--drafter and --head go with a qwen35 checkpoint")
-            import checkpoint_glimmer15 as G
-            G.build(a, Job, fingerprint, die)
-            return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)
         return

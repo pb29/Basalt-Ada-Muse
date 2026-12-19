@@ -118,6 +118,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
+    // the GGUF-source packs keep the attention's projections apart (their own GGML types) instead of the release's fused
+    // NVFP4 qgkv planes
+    p.native = !p.tensors.count("blk.0.attn_qgkv.weight");
+    if (p.native && !p.tensors.count("blk.0.attn_q.weight")) {
+        err = path + ": a pack with neither the fused attn_qgkv nor the separate attn_q tensors";
+        return false;
+    }
     return true;
 }
 

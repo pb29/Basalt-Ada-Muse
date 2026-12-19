@@ -28,20 +28,26 @@ constexpr int kChunk = 2048;
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
-/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale.
+/// A weight matrix [rows][K]: NVFP4 planes (kernels/nvfp4_planes.hpp) with its device FP32 tensor scale (`type` 45), or
+/// a GGML-quantized block matrix the engine reads natively (`type`: the GGUF type id, `scale` null — every type here has
+/// a native_mmvq decode kernel and an MMQ prefill tile).
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 45;                        ///< kTypeNvfp4Planes unless the loader says otherwise
 };
 
 struct LayerWeights {
     LayerShape sh;
     RopeTab rope;                         ///< the layer kind's rotary tables (a global layer's rotate nothing)
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
-    /// of the layer before, whose ffn_end applies it)
+    /// of the layer before, whose ffn_end applies it); a GGUF-source pack's F32 norms are plain multipliers, taken as they are
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
+    /// A GGUF-source pack keeps the attention's four projections apart (their own GGML types); native mode loads these and
+    /// leaves qgkv empty. The products run per matrix into slices of one buffer.
+    Mat nq, ngate, nk, nv;
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
@@ -103,6 +109,9 @@ public:
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    /// A GGUF-source pack's matrix: raw GGML blocks of one type (validated against native MMVQ's byte count), no scale.
+    bool mat_native(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                    std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
@@ -126,7 +135,7 @@ private:
     std::vector<LayerWeights> layers_;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
-    Mat embd_, head_;
+    Mat embd_, head_;                          ///< NVFP4 [vocab_rows][n_embd], or native: the GGUF tensors' own row counts
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card

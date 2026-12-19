@@ -15,6 +15,8 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -168,13 +170,31 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     return p;
 }
 
-// A norm's BF16 weights as the fp32 factors the kernels read: 1 + w for a layer's centered norms, w for the final one.
+// A norm's weights as the fp32 factors the kernels read. The release's BF16: 1 + w for a layer's centered norms, w for
+// the final one. A GGUF-source pack's F32: plain multipliers taken as they are (llama.cpp applies x * w).
 float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::string& err) {
     const int64_t E = pack_.geo.n_embd;
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) E * 2) {
+    if (!t || !((t->type == kTypeBF16 && t->bytes == (uint64_t) E * 2) ||
+                (pack_.native && t->type == kTypeF32 && t->bytes == (uint64_t) E * 4))) {
         err = name + (t ? " is not BF16 [n_embd]" : " is missing");
         return nullptr;
+    }
+    auto upload = [&](std::vector<float>&& f) -> float* {
+        float* p = (float*) device_buf((uint64_t) E * 4);
+        if (!p || core::device_copy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "out of device memory loading " + name;
+            return nullptr;
+        }
+        return p;
+    };
+    if (pack_.native) {
+        std::vector<float> f((size_t) E);
+        if (!platform::pread_all(fd_, f.data(), t->bytes, t->offset)) {
+            err = "cannot read " + name;
+            return nullptr;
+        }
+        return upload(std::move(f));
     }
     std::vector<uint16_t> raw((size_t) E);
     if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
@@ -188,12 +208,7 @@ float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::strin
         std::memcpy(&w, &u, 4);
         f[(size_t) i] = centered ? 1.0f + w : w;
     }
-    float* p = (float*) device_buf((uint64_t) E * 4);
-    if (!p || core::device_copy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-        err = "out of device memory loading " + name;
-        return nullptr;
-    }
-    return p;
+    return upload(std::move(f));
 }
 
 float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err) {
@@ -245,6 +260,56 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     return m.scale != nullptr;
 }
 
+// A GGUF exporter pads ne to four dims with trailing ones (Muse Glimmer's does); a matrix is its first two whatever the padding.
+static bool matrix_dims(const TensorRef* t) {
+    if (!t || t->shape.size() < 2 || t->shape.size() > 4) return false;
+    for (size_t i = 2; i < t->shape.size(); ++i)
+        if (t->shape[i] != 1) return false;
+    return true;
+}
+
+// A GGUF-source pack's matrix: the raw blocks as stored, their type checked against what native MMVQ decodes and its byte
+// count. No scale tensor: the quantized weights carry their own block scales.
+bool MuseGlimmerModel::mat_native(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                                  std::string& err) {
+    const TensorRef* t = pack_.find(name + ".weight");
+    if (!t || !basalt::kernels::native_mmvq_supported(t->type) || !matrix_dims(t) || (int64_t) t->shape[0] != K ||
+        (int64_t) t->shape[1] != rows) {
+        err = name + ".weight" + (t ? " is not a native matrix [" + std::to_string(rows) + "][" + std::to_string(K) + "]"
+                                    : " is missing");
+        return false;
+    }
+    uint64_t wb = 0;
+    try {
+        wb = (uint64_t) basalt::kernels::native_mmvq_weight_bytes(t->type, (int) K, (int) rows);
+    } catch (const std::exception& e) {
+        err = name + ".weight: " + e.what();
+        return false;
+    }
+    if (t->bytes != wb) {
+        err = name + ".weight is not the " + std::to_string(wb) + " bytes its GGML type holds";
+        return false;
+    }
+    void* p = device_buf(t->bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.dev = p;
+    it.device = load_dev_;
+    reads.add(it);
+    m.w = static_cast<uint8_t*>(p);
+    m.rows = rows;
+    m.K = K;
+    m.type = t->type;
+    weight_bytes_ += t->bytes;
+    return true;
+}
+
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions);
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions) {
@@ -269,6 +334,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cut_.n_layers = g.n_layers;
     cut_.devices = {device_};
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
+        if (pack_.native)
+            return {model::Status::Error, "museglimmer: a GGUF-source pack runs on one card; --gpu-mode split needs a release NVFP4 pack"};
         split_want_ = want;
         split_vision_ = vision_room(pack_, req.vision);
         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
@@ -285,7 +352,20 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+    if (pack_.native) {
+        // the GGUF tensors' own row counts: the head holds n_vocab rows, not vocab_rows()'s padded 128-row tiles
+        const TensorRef* te = pack_.find("token_embd.weight");
+        const TensorRef* th = pack_.find("output.weight");
+        if (!te || !th || !matrix_dims(te) || !matrix_dims(th) || (int64_t) te->shape[0] != E ||
+            (int64_t) th->shape[0] != E)
+            return fail("the pack's token_embd / output tensors are malformed");
+        if (!basalt::kernels::embed_type_supported(te->type))
+            return fail("the pack's token_embd is not a type the engine reads natively");
+        if (!mat_native("token_embd", (int64_t) te->shape[1], E, reads, file, embd_, err) ||
+            !mat_native("output", (int64_t) th->shape[1], E, reads, file, head_, err))
+            return fail(err);
+    } else if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
+        return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -316,9 +396,23 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         load_dev_ = device_of(card_of(l));
         w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
         const uint64_t before = weight_bytes_;
-        if (!mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, err) || !mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
-            !mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, err) || !mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) ||
-            !mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
+        if (pack_.native) {
+            // the four attention projections apart, each its own GGML type; the products run per matrix into slices of
+            // one buffer (session_forward.cpp)
+            if (!mat_native(b + "attn_q", qd, E, reads, file, w.nq, err) || !mat_native(b + "attn_gate", qd, E, reads, file,
+                          w.ngate, err) ||
+                !mat_native(b + "attn_k", kd, E, reads, file, w.nk, err) || !mat_native(b + "attn_v", kd, E, reads, file, w.nv,
+                           err) ||
+                !mat_native(b + "attn_output", E, qd, reads, file, w.o, err) ||
+                !mat_native(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, err) ||
+                !mat_native(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) ||
+                !mat_native(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
+                return fail(err);
+        } else if (!mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, err) ||
+                   !mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
+                   !mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, err) ||
+                   !mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) ||
+                   !mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
             return fail(err);
         layer_bytes_.push_back(weight_bytes_ - before);
         // [split] a layer's attention norm runs in the layer before's ffn_end (layer 0's in the embedding's step): on that
@@ -329,9 +423,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
             !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
             return fail(err);
-        if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
-            !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
-            return fail(err);
+        if (!pack_.native) {   // the release's static MLP activation scales; a GGUF-source pack has none
+            if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
+                !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
+                return fail(err);
+        }
     }
     load_dev_ = device_;
 
@@ -354,7 +450,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
                           "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g) / (double) kGiB);
+                          (double) PromptPath::bytes(g, pack_.native) / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare
@@ -379,17 +475,23 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), gran);
     floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
-        return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
-                                                            " MiB, " + std::to_string(free_b >> 20) + " MiB available; lower --max-context")};
+        // a browser or another resident process holds part of the card: start anyway; the pool holds what fits and
+        // conversations park in RAM as it fills (session_pool), instead of refusing the whole start
+        basalt::log::warn("basalt museglimmer", "--max-context %lld needs %llu MiB, %llu MiB available: the KV pool holds less "
+                                                 "than one whole-context conversation; conversations park in RAM as the pool fills",
+                          (long long) want, (unsigned long long) (one_conv >> 20), (unsigned long long) (free_b >> 20));
     std::vector<model::KvFloorLaid> laid;
-    if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, floor_shape_.plan.conv(want)}}, laid);
+    if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, one_conv > free_b ? 0 : free_b - one_conv, UINT64_MAX, 0, floor_shape_.plan.conv(want)}}, laid);
         !e.empty())
         return {model::Status::Error, e};
     floor_extras_ = {laid[0].extra};
     ctx_ = want;
-    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of NVFP4 on the card as the release stores them (projections, embedding "
-                      "and head); context %lld x %llu sessions, %s KV",
-                      (double) weight_bytes_ / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
+    basalt::log::info("basalt museglimmer", pack_.native
+                                                ? "weights: %.2f GiB of GGML-quantized tensors on the card as their .gguf stores them "
+                                                  "(projections, embedding and head); context %lld x %llu sessions, %s KV"
+                                                : "weights: %.2f GiB of NVFP4 on the card as the release stores them (projections, "
+                                                  "embedding and head); context %lld x %llu sessions, %s KV",
+                        (double) weight_bytes_ / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }
 
@@ -413,11 +515,11 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             const core::OnDevice on(device_of(c));
             short_of |= pool_room(c) < one_conv(c) + (c == 0 ? kSessionOwn : 0) + floor_extras_[(size_t) c];
         }
-        if (short_of) {
-            basalt::log::info("basalt museglimmer", "%d slots of %d: the next would leave the KV pool short of one conversation of the "
-                              "whole context", i, req.sessions);
-            break;
-        }
+        if (short_of)
+            // the pool holds less than one whole-context conversation per slot: make the slot anyway; its KV comes
+            // from the pool on demand and parks in RAM as the pool fills (session_pool), instead of dropping the slot
+            basalt::log::warn("basalt museglimmer", "%d slots of %d: the next leaves the KV pool short of one conversation of the "
+                                     "whole context; the slot parks in RAM as the pool fills", i, req.sessions);
         std::string err;
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "museglimmer: " + err};
@@ -432,7 +534,9 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const uint64_t budget = pool_room(c);
         const core::KvFloorPlan one{1, ctx_, [&, c](int64_t p) { return floor_shapes_[(size_t) c].plan.conv(p) + kSessionGraphs; }};
         if (std::string e = core::kv_pool_context_refusal(cards > 1 ? floor_shapes_[(size_t) c].label : "", one, budget); !e.empty())
-            return {model::Status::Error, e};
+            // the card holds less than one whole-context conversation (a browser or another resident process): start
+            // anyway; the pool holds what fits and conversations park in RAM as it fills (session_pool)
+            basalt::log::warn("basalt museglimmer", "%s", e.c_str());
         kv_pool(c).pool.set_budget(budget);
         all += budget;
         if (kv_floor_ != 0) {
@@ -476,7 +580,7 @@ uint64_t vision_room(const Pack& pack, bool vision) {
     std::string err;
     const core::Json* kv = pack.file.meta().get("gguf_kv");
     if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
-    const uint64_t region = vision::region_bytes(vg), lent = PromptPath::bytes(pack.geo);
+    const uint64_t region = vision::region_bytes(vg), lent = PromptPath::bytes(pack.geo, pack.native);
     return region > lent ? region - lent : 0;
 }
 

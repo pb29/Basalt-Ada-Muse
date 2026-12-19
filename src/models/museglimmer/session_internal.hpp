@@ -61,6 +61,9 @@ struct Shared {
     float *qg = nullptr, *qp = nullptr;                                  // [R][qgkv rows], [R][n_head hd]
     void* act = nullptr;                                                 // wgemm activations
     void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
+    float *ng = nullptr, *nu = nullptr;                                  // a native pack's gate/up products [R][n_ff]
+    float* act_f32 = nullptr;                                            // a native pack's attention output [R][n_head hd]
+    void* q8 = nullptr;                                                  // a native pack's q8_1 activation image of its products
     wg::Workspace ws;                                                    // the products' split-K sums
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // the head's rows [R][vocab rows]
@@ -195,10 +198,17 @@ private:
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
+    /// A native pack's matrix product over the q8_1 image already quantized in x.q8: column j's `m.rows` values at
+    /// y + j * m.rows (session_forward.cpp).
+    void nmmvq(const Mat& m, float* y, int rows, cudaStream_t st);
     void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false);
+    /// The native pack's forward (session_forward.cpp): the same arithmetic with the GGML matrices against q8_1
+    /// activations — body_native runs the embedding and the head, layers_native one layer.
+    void body_native(int rows, int head, int64_t full_keys, float* logits, bool tree);
+    void layers_native(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);

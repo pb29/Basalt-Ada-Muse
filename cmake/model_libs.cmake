@@ -454,7 +454,7 @@ target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
 endif()
 
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_GLIMMER15)
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
 # The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
 # only model, so the stack is built with it
 add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dense/forward.cpp
@@ -499,18 +499,6 @@ if(BUILD_TESTING)
   target_include_directories(qwen35_split_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen35_split_plan_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen35_split_plan_test COMMAND qwen35_split_plan_test)
-endif()
-endif()
-
-if(BASALT_MODEL_GLIMMER15)
-add_library(model_glimmer15 STATIC src/models/glimmer15/adapter.cpp src/models/glimmer15/loaded.cpp src/models/glimmer15/memory_plan.cpp src/models/glimmer15/pretok_glimmer15.cpp)
-target_include_directories(model_glimmer15 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_glimmer15 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
-if(BUILD_TESTING)
-  add_executable(glimmer15_pretok_test src/models/glimmer15/pretok_test.cpp src/models/glimmer15/pretok_glimmer15.cpp)
-  target_include_directories(glimmer15_pretok_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-  target_link_libraries(glimmer15_pretok_test PRIVATE tokenizer)
-  basalt_cpu_test(NAME glimmer15_pretok_test COMMAND glimmer15_pretok_test)
 endif()
 endif()
 

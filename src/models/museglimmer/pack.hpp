@@ -57,6 +57,9 @@ struct Pack {
     core::ModelFile file;
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
+    /// A GGUF-source pack (converted from a .gguf): the attention's four projections apart as their own GGML types and
+    /// F32 norms, no NVFP4 planes or activation scales. Set by open_pack: blk.0.attn_qgkv.weight absent.
+    bool native = false;
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

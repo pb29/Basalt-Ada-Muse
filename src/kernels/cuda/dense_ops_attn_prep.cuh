@@ -41,7 +41,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
                                                             const int32_t* pos, int n_head, int n_kv, QO* q_out,
                                                             __half* k_cache, __half* v_cache, int64_t cell0, int q_stride,
                                                             int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv,
-                                                            Segs segs) {
+                                                            Segs segs, float q_scale = 1.0f) {
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float red[HDW / 32];
@@ -79,7 +79,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     const int head = is_q ? j : j - n_head;
     const float x = is_q ? ldf(q_full + (t * n_head + head) * q_stride + d) : ldf(k + (t * n_kv + head) * HDW + d);
     const float inv = rsqrtf(block_sum(x * x, red) / (float) HDW + eps);
-    float y = x * inv * (is_q ? q_norm[d] : k_norm[d]);
+    float y = x * inv * (is_q ? (q_norm ? q_norm[d] : 1.0f) : (k_norm ? k_norm[d] : 1.0f)) * (is_q ? q_scale : 1.0f);
     const int half = rope.rot / 2;
     xs[d] = y;
     __syncthreads();

@@ -136,6 +136,8 @@ struct Attn {
     int64_t max_keys = 0;
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
+    float* act_f32 = nullptr;            ///< or the gated output in fp32 ([rows][n_head hd]), a native pack's o-product
+                                         ///< quantizing it; null when `act` carries the output, and vice versa
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]

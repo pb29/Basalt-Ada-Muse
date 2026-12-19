@@ -12,6 +12,13 @@ struct AdaParams {
     float* amax;
     int64_t ld;
     int rows, K, tokens, tok_tiles;
+    // F32 SwiGLU (optional): the output quantized as quantize_static quantizes it, in place of dst: codes [tokens][cols / 2],
+    // scales in token tiles, q_gs[t] = *q_g
+    uint8_t* q_codes;
+    uint8_t* q_scales;
+    float* q_gs;
+    const float* q_g;
+    int q_cols;
 };
 
 __device__ __forceinline__ uint32_t ada_su(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
@@ -57,7 +64,7 @@ __device__ __forceinline__ void ada_mma_f16(float (&c)[4], unsigned a0, unsigned
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template <bool SWIGLU, bool ADD, bool BF = false>
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
 __global__ void __launch_bounds__(128) fp4_dense_ada_kernel(const __grid_constant__ AdaParams p) {
     constexpr int kAdaBT = 64, kAdaBR = 64, kAdaBK = 64;
     constexpr int kBBranches = SWIGLU ? 2 : 1;
@@ -140,11 +147,75 @@ __global__ void __launch_bounds__(128) fp4_dense_ada_kernel(const __grid_constan
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int t = token_begin + wtk * 32 + mm * 16 + (lane >> 2) + 8 * h;
-            if (t >= p.tokens) continue;
-            const float g = p.gs[t];
+            // a quantized SwiGLU runs every token of the tile, as zeros past the call's (its group shuffles take the
+            // whole warp, and its scales are zero)
+            const bool live = t < p.tokens;
+            if (!live && !(SWIGLU && F32 && p.q_codes)) continue;
+            const float g = live ? p.gs[t] : 0.0f;
             const int r0 = row_begin + wrw * 32 + 2 * (lane & 3);
             if constexpr (SWIGLU) {
                 const float ag = __fmul_rn(g, s0), au = __fmul_rn(g, s1);
+                if constexpr (F32) {
+                    float v[4][2];
+#pragma unroll
+                    for (int f = 0; f < 4; ++f) {
+                        const float gg0 = __fmul_rn(acc[mm][f][2 * h], ag);
+                        const float uu0 = __fmul_rn(acc[mm][f + 4][2 * h], au);
+                        const float gg1 = __fmul_rn(acc[mm][f][2 * h + 1], ag);
+                        const float uu1 = __fmul_rn(acc[mm][f + 4][2 * h + 1], au);
+                        v[f][0] = live ? __fmul_rn(kernels::silu_quotient(gg0), uu0) : 0.0f;
+                        v[f][1] = live ? __fmul_rn(kernels::silu_quotient(gg1), uu1) : 0.0f;
+                    }
+                    if (!p.q_codes) {   // swiglu_f32: the FP32 rows straight from the accumulators
+                        float* const out = static_cast<float*>(p.dst) + (int64_t) t * p.ld + r0;
+#pragma unroll
+                        for (int f = 0; f < 4; ++f) *reinterpret_cast<float2*>(out + 8 * f) = make_float2(v[f][0], v[f][1]);
+                        continue;
+                    }
+                    // quantize_static's arithmetic on the warp half's two groups of 16 outputs (fragments 0-1 and 2-3):
+                    // the four lanes of a token hold pairs 4 f' + (lane & 3) of a group, codes byte (lane & 3) and
+                    // 4 + (lane & 3); one lane of each group writes its scale
+                    const float qg = *p.q_g;
+                    const float raw_inv_g = qg > 0.0f ? 1.0f / qg : 0.0f;
+                    const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
+#pragma unroll
+                    for (int grp = 0; grp < 2; ++grp) {
+                        float m = 0.0f;
+#pragma unroll
+                        for (int f = 2 * grp; f < 2 * grp + 2; ++f) m = fmaxf(m, fmaxf(fabsf(v[f][0]), fabsf(v[f][1])));
+                        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+                        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+                        const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+                        const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+                        const float sd_g = sd * qg;
+                        const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
+                        const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
+                        uint32_t w[2];
+#pragma unroll
+                        for (int k = 0; k < 2; ++k) {
+                            const int f = 2 * grp + k;
+                            // E2M1 RN-satfinite without sm_100's cvt instruction: quantize_kernel's software rounding, same pairing
+                            auto e2m1 = [](float val) -> uint32_t {
+                                const float a = fabsf(val);
+                                const uint32_t code = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3
+                                                    : a <= 2.5f  ? 4 : a < 3.5f  ? 5 : a <= 5.0f  ? 6 : 7;
+                                return code | (val < 0.0f && code ? 8u : 0u);
+                            };
+                            const uint32_t c = e2m1(v[f][0] * inv) | (e2m1(v[f][1] * inv) << 4);   // v[f][0] the low nibble, as the hardware cvt put it
+                            w[k] = (uint32_t) (c & 0xff) << (8 * (lane & 3));
+                            w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 1);
+                            w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 2);
+                        }
+                        const int b = (row_begin + wrw * 32) / 16 + grp;   // the group's index in the row
+                        if ((lane & 3) == grp) {
+                            if (live) *reinterpret_cast<uint2*>(p.q_codes + (int64_t) t * (p.q_cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
+                            p.q_scales[((int64_t) (t / 256) * (p.q_cols / 256) + b / 16) * 4096 + (t % 256) * 16 + (b & 15)] =
+                                (uint8_t) sb;
+                        }
+                    }
+                    if (live && row_begin == 0 && wrw == 0 && (lane & 3) == 0) p.q_gs[t] = qg;
+                    continue;
+                }
                 __nv_bfloat16* const out = static_cast<__nv_bfloat16*>(p.dst) + (int64_t) t * p.ld + r0;
                 float m = 0.0f;
 #pragma unroll
@@ -194,9 +265,11 @@ __global__ void __launch_bounds__(128) fp4_dense_ada_kernel(const __grid_constan
         }
 }
 
-template <bool SWIGLU, bool ADD, bool BF = false>
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
 void launch_ada(const void* w0, const void* w1, const float* ws0, const float* ws1, int64_t rows, int64_t K,
-                const void* act, const float* gs, int64_t tokens, void* dst, int64_t ld, float* amax, cudaStream_t s) {
+                const void* act, const float* gs, int64_t tokens, void* dst, int64_t ld, float* amax, cudaStream_t s,
+                uint8_t* q_codes = nullptr, uint8_t* q_scales = nullptr, float* q_gs = nullptr,
+                const float* q_g = nullptr, int q_cols = 0) {
     AdaParams p{};
     p.w0 = static_cast<const uint8_t*>(w0);
     p.w1 = static_cast<const uint8_t*>(w1);
@@ -211,7 +284,12 @@ void launch_ada(const void* w0, const void* w1, const float* ws0, const float* w
     p.K = (int) K;
     p.tokens = (int) tokens;
     p.tok_tiles = (int) ((tokens + 63) / 64);
+    p.q_codes = q_codes;
+    p.q_scales = q_scales;
+    p.q_gs = q_gs;
+    p.q_g = q_g;
+    p.q_cols = q_cols;
     const int row_tiles = (int) (rows / 64);
-    fp4_dense_ada_kernel<SWIGLU, ADD, BF><<<(unsigned) (row_tiles * p.tok_tiles), 128, 0, s>>>(p);
+    fp4_dense_ada_kernel<SWIGLU, ADD, BF, F32><<<(unsigned) (row_tiles * p.tok_tiles), 128, 0, s>>>(p);
     ck(cudaGetLastError(), "product");
 }

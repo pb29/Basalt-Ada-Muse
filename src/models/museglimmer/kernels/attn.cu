@@ -39,23 +39,22 @@ __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
     return kv.c[kv.at.n > 0 ? bk::seg_of(kv.at, row) : 0];
 }
 
-// The rotation of a head row held across the warp: lanes 0..15 hold the first half's dims, 16..31 their partners. Dim i
-// (i < rot) becomes x_i cos - x_{i+h} sin, its partner x_{i+h} cos + x_i sin, the angle's cos and sin from the tables.
+// The rotation of a head row held across the warp, in llama.cpp's GGML_ROPE_TYPE_NORMAL pairing for this model: pairs of
+// consecutive dims (2j, 2j+1) share the angle theta_j = pos * base^(-2j/hd). Lane l holds dims 4l..4l+3, so both of its
+// pairs are local -- no shuffle. The cos and sin come from the tables as before.
 __device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos, const RopeTab& t) {
     constexpr int H = kHeadDim / 2;
-    float other[D];
-#pragma unroll
-    for (int i = 0; i < D; ++i) other[i] = __shfl_xor_sync(0xffffffffu, x[i], 16);
-    const bool hi = lane >= 16;
     const float2* lo_row = reinterpret_cast<const float2*>(t.lo) + (size_t) (pos & 255) * H;
     const float2* hi_row = reinterpret_cast<const float2*>(t.hi) + (size_t) (pos >> 8) * H;
 #pragma unroll
-    for (int i = 0; i < D; ++i) {
-        const int d = (lane & 15) * D + i;   // the pair's first dim
-        if (d >= rot) continue;
-        const float2 a = hi_row[d], b = lo_row[d];
+    for (int p = 0; p < D / 2; ++p) {
+        const int j = lane * (D / 2) + p;   // the pair's index; its dims 2j and 2j+1 both live in this lane
+        if (j >= rot) continue;             // a NoPE layer has rot == 0
+        const float2 a = hi_row[j], b = lo_row[j];
         const float c = a.x * b.x - a.y * b.y, s = a.y * b.x + a.x * b.y;
-        x[i] = hi ? x[i] * c + other[i] * s : x[i] * c - other[i] * s;
+        const float x0 = x[2 * p], x1 = x[2 * p + 1];
+        x[2 * p]     = x0 * c - x1 * s;
+        x[2 * p + 1] = x0 * s + x1 * c;
     }
 }
 
@@ -214,7 +213,8 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     for (int c = 0; c < kMaxChunks; ++c)
         if (c < sp.chunks) A += pv[c] * wt[c];
     const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
-    static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
+    if (a.act) static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
+    if (a.act_f32) a.act_f32[((size_t) r * sh.n_head + head) * hd + d] = o;
 }
 
 // grid (layer, k / v): a block copies its cache's cells of the path in order

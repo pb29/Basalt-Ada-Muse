@@ -46,8 +46,9 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
-                     const uint32_t* tree_mask) {
-    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells) {
+                     const uint32_t* tree_mask, int head_dim, int64_t window) {
+    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells ||
+        (head_dim != 128 && head_dim != 256) || window < 0) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
     }
@@ -56,14 +57,21 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     r.cap = max_cells;
     r.pos_dev = pos_dev;
     r.tree_mask = tree_mask;
+    r.window = window;
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
-    launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q, gated16,
-                       far_kv);
+    if (head_dim == 128)
+        launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q, gated16,
+                           far_kv);
+    else
+        launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q, gated16,
+                           far_kv);
 }
 
 void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* segs, int n_seg, float* scratch,
-                          int64_t max_cells, float* out, void* stream, const float* gate_q, uint16_t* gated16) {
-    if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX) {
+                          int64_t max_cells, float* out, void* stream, const float* gate_q, uint16_t* gated16,
+                          int head_dim, int64_t window) {
+    if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
+        (head_dim != 128 && head_dim != 256) || window < 0) {
         basalt::log::error("basalt", "gqa_decode_attn_segs: invalid arguments");
         std::exit(1);
     }
@@ -84,9 +92,13 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
         d.r[k].cap = max_cells;
         d.r[k].pos_dev = g.pos_dev;
         d.r[k].tree_mask = g.tree_mask;
+        d.r[k].window = window;
     }
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
-    launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
+    if (head_dim == 128)
+        launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
+    else
+        launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
 }
 
 int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4) {
@@ -106,16 +118,19 @@ int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, 
 
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
-                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl) {
+                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl, int head_dim,
+                              int64_t window) {
     if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
-        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (ntl != 1 && ntl != 2)) {
+        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (ntl != 1 && ntl != 2) ||
+        (head_dim != 128 && head_dim != 256) || window < 0) {
         basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
         std::exit(1);
     }
+    if (head_dim == 128) ntl = 1;   // the two-tile form is built for 256-wide heads
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     const int gx = decode_splits(n_chunks);
-    const float scale = 1.4426950408889634f / sqrtf(256.0f);
-    const DevDecSegs segs{meta, kv, kv_stride, max_cells};
+    const float scale = 1.4426950408889634f / sqrtf((float) head_dim);
+    const DevDecSegs segs{meta, kv, kv_stride, max_cells, window};
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
     const cudaStream_t s = (cudaStream_t) stream;
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
@@ -132,7 +147,11 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
     const auto run = [&](auto kernel) {
         launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     };
-    if (ntl == 2) {
+    if (head_dim == 128) {
+        if (i8 && f4) run(decode_mma_kernel<128, true, true, 1, DevDecSegs>);
+        else if (i8) run(decode_mma_kernel<128, true, false, 1, DevDecSegs>);
+        else run(decode_mma_kernel<128, false, false, 1, DevDecSegs>);
+    } else if (ntl == 2) {
         if (i8 && f4) run(decode_mma_kernel<256, true, true, 2, DevDecSegs>);
         else if (i8) run(decode_mma_kernel<256, true, false, 2, DevDecSegs>);
         else run(decode_mma_kernel<256, false, false, 2, DevDecSegs>);
@@ -142,8 +161,12 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
         else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);
     }
     check("gqa decode attention dev");
-    launch_pdl(decode_merge_kernel<256, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(256), 0, s,
-               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+    if (head_dim == 128)
+        launch_pdl(decode_merge_kernel<128, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(128), 0, s,
+                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+    else
+        launch_pdl(decode_merge_kernel<256, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(256), 0, s,
+                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
     check("gqa decode attention/merge dev");
 }
 

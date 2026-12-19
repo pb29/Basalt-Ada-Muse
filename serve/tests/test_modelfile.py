@@ -72,6 +72,17 @@ class Derivation(Tmp):
         self.assertNotIn("vision", cfg)
         self.assertEqual(engine_args(cfg), cfg["args"])
 
+    def test_add_bos_str_comes_from_the_metadata_flag_and_the_pack_vocab(self):
+        """llama.cpp's server prepends the BOS to raw prompts when the metadata asks for it; Muse Glimmer degenerates
+        without it, so the handler needs the string — read from the pack's own vocab by the metadata's bos id."""
+        kv = {"tokenizer.ggml.add_bos_token": True, "tokenizer.ggml.bos_token_id": 0}
+        cfg = modelfile.model_config(modelfile.ModelSpec(self.build(meta={"gguf_kv": kv})), str(self.engine_bin))
+        self.assertEqual(cfg["add_bos_str"], "a")   # the test tokenizer's vocab.json is {"a": 0}
+
+    def test_no_add_bos_str_without_the_flag(self):
+        cfg = modelfile.model_config(modelfile.ModelSpec(self.build()), str(self.engine_bin))
+        self.assertNotIn("add_bos_str", cfg)
+
     def test_cache_key_is_the_meta_hash(self):
         path = self.build()
         key = ModelFile(path).sections["meta"][2].hex()[:16]

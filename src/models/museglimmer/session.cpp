@@ -2,6 +2,7 @@
 // own buffers, and make_session.
 #include "models/museglimmer/session_internal.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -16,13 +17,19 @@ namespace {
 // Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits; `head`: the head's rows (a split's
 // later card runs no head).
 template <class A>
-void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true) {
+void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool native = false) {
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
     s.qg = f(R * QG), s.qp = f(R * qd);
     s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
     s.act_h = a(wg::act_bytes(g.n_ff));
+    if (native) {   // the GGML products: gate/up's fp32 rows, the attention output in fp32, one q8_1 image of the widest input
+        s.ng = f(R * g.n_ff), s.nu = f(R * g.n_ff);
+        s.act_f32 = f(R * qd);
+        const int64_t wide = std::max(E, std::max(qd, (int64_t) g.n_ff));
+        s.q8 = a(bk::native_q8_1_bytes((int) wide, (int) R));
+    }
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
@@ -67,10 +74,10 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
     };
     {
         Shared s;
-        lay_shared(s, g, window_rows(sessions), sessions > 1, count);
-        if (sessions > 1) lay_shared(s, g, kRows, false, count);   // the side scratch
+        lay_shared(s, g, window_rows(sessions), sessions > 1, count, true, pack.native);
+        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, pack.native);   // the side scratch
     }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, pack.native));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -102,7 +109,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head);
+    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.pack().native);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {

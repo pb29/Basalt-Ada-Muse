@@ -58,9 +58,18 @@ struct Layer {
     Linear qkv, z, out;
     const uint16_t* w_ab = nullptr;     ///< bf16 [2 v_heads][n_embd]: the alpha rows, then the beta rows
     const float *dt = nullptr, *ssm_a = nullptr, *conv = nullptr, *gamma = nullptr;
-    // attention: q gives [query | gate] per head
+    // attention: q gives [query | gate] per head (or `attn_gate`, a separate projection, when set)
     Linear q, k, v, o;
-    const float *q_norm = nullptr, *k_norm = nullptr;
+    Linear attn_gate;                   ///< a separate gate projection (AQ rows); empty when q carries the gate
+    const float *q_norm = nullptr, *k_norm = nullptr;   ///< null: weightless (scale 1)
+    float qk_scale = 1.0f;              ///< the query's scale after its norm (1: none)
+    int window = 0;                     ///< a sliding window (0: full attention)
+    bool nope = false;                  ///< no rotary positions for this layer
+    const float* attn_post_norm = nullptr;  ///< a post-attention norm on the output before the residual add
+    const float* ffn_post_norm = nullptr;   ///< a post-FFN norm on the output before the residual add
+    float post_eps = 1e-8f;             ///< the post norms' eps
+    float attn_eps = 0.0f;              ///< the input norm's eps (0: Geometry::eps)
+    float ffn_eps = 0.0f;               ///< the FFN input norm's eps (0: Geometry::eps)
     // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: n_ff wide)
     Linear gate, up, down;
     // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
@@ -108,6 +117,8 @@ struct Geometry {
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
+    float embed_norm_eps = 0.0f;        ///< a weightless RMSNorm on the embedding rows (0: none)
+    int max_window = 0;                 ///< the widest sliding window any layer runs (0: full attention)
     std::vector<Mixer> kinds;
     int64_t context_length = 0;          ///< the longest context the model supports
     int gdn_layers() const;
@@ -140,6 +151,8 @@ struct Options {
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     std::vector<uint64_t> layer_bytes;  ///< each layer's weight bytes in the pack (the server's weight map; empty: none)
     bool vision = false;                ///< requests may carry images
+    float logit_softcap = 0.0f;         ///< the final-logit softcap (0: none): cap * tanh(logits * mult / cap)
+    float logit_multiplier = 1.0f;      ///< the logits' pre-softcap multiplier
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
     bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
     bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks (kernels::KvInt8::k8v5)

@@ -85,6 +85,19 @@ def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True, vision_e
     return {"vision_bin": str(side), "model": os.path.abspath(mf.path)}
 
 
+_NO_BOS = object()
+
+
+def add_bos_str(kv: dict, tokenizer: dict):
+    """The BOS string a pack's metadata asks raw prompts to open with, read from its own vocab by the metadata's
+    bos id; _NO_BOS when the metadata does not ask for it. (llama.cpp's server prepends the BOS to raw
+    (untemplated) prompts when the metadata asks for it; Muse Glimmer degenerates without it.)"""
+    if not kv.get("tokenizer.ggml.add_bos_token"):
+        return _NO_BOS
+    vocab = json.loads(tokenizer["vocab.json"]) if "vocab.json" in tokenizer else {}
+    return next((t for t, i in vocab.items() if i == kv.get("tokenizer.ggml.bos_token_id")), None)
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     """One model the server runs. `engine_words` are its engine flags as given. `vision`: a GPU number as a string, "cpu"
@@ -122,6 +135,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
+    if (bos := add_bos_str(meta.get("gguf_kv") or {}, cfg["tokenizer"])) is not _NO_BOS:
+        cfg["add_bos_str"] = bos
     if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")

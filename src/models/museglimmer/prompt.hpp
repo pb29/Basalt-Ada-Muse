@@ -8,6 +8,7 @@
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"   // the MMQ launch context (native packs' prompt products)
 #include "models/museglimmer/split_blas.hpp"
 
 #include <cuda_runtime.h>
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::museglimmer {
@@ -29,8 +31,8 @@ class PromptPath {
 public:
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
-    /// The device bytes init takes for a model of geometry `g`.
-    static uint64_t bytes(const Geometry& g);
+    /// The device bytes init takes for a model of geometry `g`; `native`: a GGUF-source pack's MMQ route's buffers.
+    static uint64_t bytes(const Geometry& g, bool native = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -68,10 +70,25 @@ public:
 
 private:
     struct Carve;
-    void layout(Carve& c, const Geometry& g);
+    void layout(Carve& c, const Geometry& g, bool native = false);
+    /// [paced] a layer's slice start: the previous slice's event, if any, and the take for this slice's rows.
+    void pace_begin(int l, int rows, bool paced, cudaStream_t st);
+    /// [paced] a layer's slice end: record this slice's event when the slice closes.
+    void pace_end(int l, int l1, bool paced, cudaStream_t st);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
+    /// [native] one product's row bounds {0, rows} on the card (cached: a chunk's rows run every layer's products).
+    void set_bounds(int rows, cudaStream_t st);
+    /// [native] y [rows][ld] = the q8_1 image in nq8() times w's [w.rows][w.K] GGML blocks through MMQ (the weights stay
+    /// quantized on int8 tensor cores); its tiles readied at the shape's first product.
+    void nproduct(const Mat& w, float* y, int64_t ld, int rows, cudaStream_t st);
+    /// [native] the q8_1 image of `x` ([rows][cols], `ld` floats apart) for weights of `type` into nq8(); a type whose
+    /// layout differs from `have` rewrites it (the image's scale layout follows the weight type's kernel).
+    void nquant(const float* x, int type, int64_t cols, int rows, cudaStream_t st);
+    /// [native] forward()'s chunk over the GGML matrices: the same arithmetic, every product against one q8_1 image.
+    void forward_native(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
+                        cudaStream_t st, bool paced);
 
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
@@ -92,6 +109,15 @@ private:
     cudaStream_t main_st_ = nullptr;
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
+    // [native] the MMQ route: one q8_1 image of the widest input at a time (the products run in order on one stream),
+    // gate/up's fp32 rows, the product bounds and their identity row map, the launch context and its readied shapes
+    void* nq8_ = nullptr;                                       // mmq::q8_bytes(kChunk, max(n_embd, qd, n_ff))
+    float *ng_ = nullptr, *nu_ = nullptr;                       // [kChunk][n_ff]
+    int32_t* nbounds_ = nullptr;                                // one product's {0, rows}
+    int32_t* niota_ = nullptr;                                  // dst[i] = i for kChunk + the tile's over-read (128)
+    int last_bounds_ = -1;                                      // nbounds_'s current rows (-1: unset)
+    std::vector<std::pair<int, int64_t>> mmq_loaded_;           // (type, w_rows) readied by load()
+    std::unique_ptr<basalt::prefill::mmq::Context> mmq_own_;
     float* zero_ = nullptr;                                     // the products' beta
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)

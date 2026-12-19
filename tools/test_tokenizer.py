@@ -270,5 +270,28 @@ class Qwen4PreTokenizer(unittest.TestCase):
         self.assertIn("QWEN35", cfg["pre_pattern_source"])
 
 
+class Llama4PreTokenizer(unittest.TestCase):
+    """`llama4` (Muse Glimmer's GGUFs declare it): the GPT-4o split WITHOUT ignore_merges — llama.cpp gives `gpt-4o` and
+    `llama4` the same pre-type; verified against its llama-tokenize on Muse Glimmer 1.5 30B IQ3_XXS."""
+
+    def test_the_split_is_gpt4os_and_merges_are_not_ignored(self):
+        tokens, merges, types = synthetic(CORPUS)
+        l4 = T.Tokenizer(tokens, merges, types, pre="llama4")
+        ink = T.Tokenizer(tokens, merges, types, pre="inkling2")   # the same split, but ignore_merges
+        self.assertFalse(l4.ignore_merges)
+        for s in CORPUS:
+            self.assertEqual(l4._split(s), ink._split(s), s[:30])
+
+    def test_a_pack_names_llama4(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "llama4"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "llama4")
+        self.assertEqual(cfg["pre_patterns"], T.INKLING2_PATTERNS)
+        self.assertIn("GPT4O", cfg["pre_pattern_source"])
+
+
 if __name__ == "__main__":
     unittest.main()

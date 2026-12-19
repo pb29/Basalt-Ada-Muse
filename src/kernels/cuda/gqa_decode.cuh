@@ -63,6 +63,7 @@ struct DevDecSegs {
     const AttnSegKv* kv = nullptr;
     int kv_stride = 1;
     int64_t cap = 0;
+    int64_t window = 0;   // the layer's sliding window (0: full)
 };
 __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     int k = 0;
@@ -81,6 +82,7 @@ __device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
     r.cap = s.cap;
     r.pos_dev = s.meta->pos0 + k;
     r.tree_mask = s.meta->tree_mask[k];
+    r.window = s.window;
     return r;
 }
 __device__ __forceinline__ const __half* seg_kc(const DecSegs& s, int k) { return s.kc[k]; }
