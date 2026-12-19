@@ -54,7 +54,8 @@ JOYAI_PATTERNS = [
 ]
 # `hy_v4` (Hy4-flash) is the same three regexes (LLAMA_VOCAB_PRE_TYPE_HY_V4 shares the JOYAI_LLM case).
 # `inkling2` (Inkling 2): OpenAI's o200k split, the one regex of the checkpoint's tokenizer.json (llama.cpp maps it to
-# LLAMA_VOCAB_PRE_TYPE_GPT4O).
+# LLAMA_VOCAB_PRE_TYPE_GPT4O). The pre string `llama4` — Muse Glimmer's GGUFs among them — routes here in llama.cpp too,
+# without ignore_merges.
 INKLING2_PATTERNS = [
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -89,11 +90,12 @@ MISTRAL5_PATTERNS = [
     r"|\s+",
 ]
 PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS,
-                "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS}
-PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "mistral5": "TEKKEN", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
+                "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS, "museglimmer": INKLING2_PATTERNS, "llama4": INKLING2_PATTERNS}
+PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "mistral5": "TEKKEN", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4",
+               "museglimmer": "GPT4O", "llama4": "GPT4O"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4", "mistral5"}   # qwen4: the qwen35 split, tiktoken-encoded
+IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4", "mistral5", "museglimmer"}   # qwen4: the qwen35 split, tiktoken-encoded
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
@@ -405,7 +407,8 @@ def extract_metadata(md: dict, out_dir) -> dict:
         "vocab_size": len(tk.tokens),
         "n_merges": len(tk.ranks),
         "special_ids": tk.special_ids,
-        "add_bos_token": False,
+        # the metadata's own flag: a port reading this must condition raw prompts as llama.cpp's server does
+        "add_bos_token": bool(md.get("tokenizer.ggml.add_bos_token", False)),
         # shipped rather than re-derived by readers, so a port cannot lose the `\p{M}` classes
     }
     if tk.pre in PRE_PATTERNS:

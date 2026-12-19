@@ -34,7 +34,7 @@
 ARG CUDA_TAG=13.4.3
 
 # ------------------------------------------------------------------ build stage
-FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
+FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
 ARG CUDA_ARCH=89
 # Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
@@ -56,7 +56,7 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=${
        cmake --build build -j"$(nproc)"
 
 # ----------------------------------------------------------------- final stage
-FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
+FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
 
 # The base already carries cuBLAS, the one CUDA library the engine loads (the
 # CUDA runtime is linked into it). python3 is what the venv's python points at;

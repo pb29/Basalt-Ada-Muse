@@ -62,6 +62,16 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream) {
     to_bf16_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(x, reinterpret_cast<__nv_bfloat16*>(y), n);
     check("to_bf16");
 }
+void gate_strided(const float* src, float* dst, int64_t T, int n_head, int hd, void* stream, int half) {
+    if (T <= 0) return;
+    gate_strided_kernel<<<blocks_for(T * n_head * hd), 256, 0, (cudaStream_t) stream>>>(src, dst, T, n_head, hd, half);
+    check("gate_strided");
+}
+void logit_softcap(float* y, int64_t n, float mult, float cap, void* stream) {
+    if (n <= 0) return;
+    logit_softcap_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(y, n, mult, cap);
+    check("logit_softcap");
+}
 void to_f32(const uint16_t* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
     to_f32_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), y, n);

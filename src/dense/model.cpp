@@ -66,7 +66,7 @@ std::string Geometry::check() const {
     if ((int) kinds.size() != n_layers || n_layers <= 0) return "the layer kinds do not cover the layers";
     if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
     if (attn_layers() > 0) {
-        if (head_dim != 256) return "attention heads must be 256 wide";
+        if (head_dim != 128 && head_dim != 256) return "attention heads must be 128 or 256 wide";
         if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > kernels::kGqaMaxGroup) return "attention head grouping not supported";
         if (rope.rot <= 0 || rope.rot > head_dim || rope.rot % 2 || rope.rot / 2 > 64) return "rotary width not supported";
     }
@@ -170,7 +170,10 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
                         prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
-                                              kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
+                                              kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4 +
+                                              (g.max_window > 0
+                                                   ? kernels::gqa_decode_scratch_floats(g.max_window, (int) T, g.n_head, g.head_dim) * 4
+                                                   : 0)
                                         : 0;
     const size_t ffn = 3 * T * g.n_ff * 4;
     return keep + std::max({gdn, attn, ffn}) + T * 4 * 6 + 32 * 256;
@@ -419,6 +422,9 @@ bool Model::ensure_chunk(std::string& err) {
         b.qo = pre_arena.take<float>(T * AQ);
         b.ao = pre_arena.take<float>(T * AQ);
         b.ag = pre_arena.take<float>(T * AQ);
+        b.gate_rows = pre_arena.take<float>(T * AQ);
+        if (gg.max_window > 0)
+            b.win_scr = pre_arena.take<float>(kernels::gqa_decode_scratch_floats(gg.max_window, (int) T, gg.n_head, gg.head_dim));
         b.attn_split = pre_arena.take<float>(kernels::gqa_prompt_split_floats((int64_t) T, gg.n_head, kAttnSplits));
         pre_arena.rewind(phase);
     }
@@ -693,6 +699,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.qo = a.take<float>(W * AQ);
     b.ao = a.take<float>(W * AQ);
     b.ag = a.take<float>(W * AQ);
+    b.gate_rows = a.take<float>(W * AQ);
     b.g = a.take<float>(W * g.n_ff);
     b.u = a.take<float>(W * g.n_ff);
     b.h = a.take<float>(W * g.n_ff);
@@ -714,6 +721,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         b.bh = a.take<float>(W * H);
         b.blp = a.take<float>(W * kernels::kLogprobStride);
         b.bsel = a.take<float>(W * bd.rank);
+        b.bpairs = a.take<float>(kernels::candidate_path_pair_floats((int) W, bd.top_k));
         b.bpos = a.take<int32_t>(W * 3);
         b.battn = a.take<float>(kernels::gqa_decode_scratch_floats(bd.window + 256, m->rows, bd.n_head, bd.head_dim));
     }

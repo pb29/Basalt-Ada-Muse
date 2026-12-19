@@ -536,6 +536,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.gpu_index = svc.gpu_indices[0]
     svc.vision_card = vision_card(cfg["vision"].get("mode")) if cfg.get("vision") else None   # a numbered sidecar's card
     svc.kv_formats = cfg.get("kv")
+    svc.add_bos_str = cfg.get("add_bos_str")           # raw prompts of a model whose metadata asks for it open with the BOS
     # what the console's model menu shows: the cards and whether it reads video, and in its tooltip the KV type and slots;
     # the cards' nvidia-smi numbers name them for the chat's Salty
     svc.card = {k: v for k, v in {"gpus": len(svc.gpu_indices), "gpu_ids": list(svc.gpu_indices),

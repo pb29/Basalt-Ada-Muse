@@ -23,7 +23,7 @@ __global__ void rms_norm_rows_kernel(const float* __restrict__ x, const float* _
     float ss = 0.0f;
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) ss = fmaf(xr[c], xr[c], ss);
     const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
-    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = xr[c] * inv * w[c];
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = xr[c] * inv * (w ? w[c] : 1.0f);
 }
 
 // (the elementwise kernels below go through launch_pdl: they read earlier kernels' outputs after pdl_wait, so those
@@ -46,13 +46,26 @@ __global__ void rms_norm_rows_bf16_kernel(const __nv_bfloat16* __restrict__ x, c
         ss = fmaf(v, v, ss);
     }
     const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
-    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = __bfloat162float(xr[c]) * inv * w[c];
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = __bfloat162float(xr[c]) * inv * (w ? w[c] : 1.0f);
 }
 __global__ void add_scaled_bf16_kernel(__nv_bfloat16* x, const float* y, const float* __restrict__ scale, int64_t n) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + (scale ? y[i] * *scale : y[i]));
+}
+// dst[(t * n_head + h) * 2 * hd + half * hd + d] = src[(t * n_head + h) * hd + d]: a separate gate or query
+// projection's rows into one half of a [T][n_head][2 * hd] q_full, where the merge and the gate kernels read them.
+__global__ void gate_strided_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t T, int n_head, int hd,
+                                    int half) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * n_head * hd) return;
+    const int64_t th = i / hd, d = i % hd;
+    dst[th * 2 * hd + half * hd + d] = src[i];
+}
+__global__ void logit_softcap_kernel(float* __restrict__ y, int64_t n, float mult, float cap) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = cap * tanhf(y[i] * mult / cap);
 }
 __global__ void to_bf16_kernel(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;

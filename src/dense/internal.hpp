@@ -80,6 +80,7 @@ struct WindowScratch {
     float* dacc = nullptr;                       // a batch window's block drafter features, packed
     float *z = nullptr;
     float *qfull = nullptr, *k = nullptr, *v = nullptr, *qo = nullptr, *ao = nullptr, *ag = nullptr;
+    float* gate_rows = nullptr;                  // a separate gate projection's rows [T][AQ]
     float *g = nullptr, *u = nullptr, *h = nullptr;
     float* attn = nullptr;                       // gqa_decode_attn's partial sums
     int32_t *tok = nullptr, *pos = nullptr;      // the window's tokens and [row][3] positions (device)
@@ -99,6 +100,7 @@ struct WindowScratch {
     // the block drafter's: its rows' q, k, v, attention and convolution coefficients, the selector's projection
     float *bq = nullptr, *bk = nullptr, *bv = nullptr, *bqo = nullptr, *bao = nullptr, *dyn = nullptr, *bh = nullptr;
     float *battn = nullptr, *blp = nullptr, *bsel = nullptr;
+    float* bpairs = nullptr;                     // the draft tree's selector dots of every candidate pair
     int32_t* bpos = nullptr;
 };
 
@@ -131,6 +133,8 @@ struct ChunkScratch {
     float *y = nullptr, *yn = nullptr;
     void* work = nullptr;
     float *qfull = nullptr, *k = nullptr, *v = nullptr, *qo = nullptr, *ao = nullptr, *ag = nullptr;
+    float* gate_rows = nullptr;                  // a separate gate projection's rows [T][AQ]
+    float* win_scr = nullptr;                    // a sliding layer's windowed prompt attention's scratch
     float* attn_split = nullptr;                  // gqa_prompt_attn's key-split scratch (kAttnSplits splits)
     float *g = nullptr, *u = nullptr, *h = nullptr;
     float *hn = nullptr, *cat = nullptr;          // the drafter's history: main's normed rows, its input rows

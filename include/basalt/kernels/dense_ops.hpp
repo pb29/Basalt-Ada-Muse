@@ -22,8 +22,12 @@ void add_scaled(float* x, const float* y, const float* scale, int64_t n, void* s
 void add_scaled(uint16_t* x, const float* y, const float* scale, int64_t n, void* stream);
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
-/// rms_norm_rows of BF16 rows (FP32 math and output).
+/// rms_norm_rows of BF16 rows (FP32 math and output).  A null `w` is the weightless norm (scale 1).
 void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream);
+/// A separate gate or query projection's rows [T][n_head * hd] into half (0 or 1) of a [T][n_head][2 * hd] q_full.
+void gate_strided(const float* src, float* dst, int64_t T, int n_head, int hd, void* stream, int half);
+/// y[i] = cap * tanh(y[i] * mult / cap) in place (the final-logit softcap).
+void logit_softcap(float* y, int64_t n, float mult, float cap, void* stream);
 /// y[i] *= scale  (n values).
 void scale_values(float* y, const float* scale, int64_t n, void* stream);
 /// h[i] = silu(g[i] * sg) * (u[i] * su)  (n values; g, u and h may each have their own row stride: rows x width).
@@ -75,12 +79,14 @@ struct RopeSpec {
 void attn_qk_prepare(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                      float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv,
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd = 256,
-                     bool gated = true, int64_t cap = 0, const int32_t* cell0_dev = nullptr, KvInt8 q8 = {}, KvFar far_kv = {});
+                     bool gated = true, int64_t cap = 0, const int32_t* cell0_dev = nullptr, KvInt8 q8 = {}, KvFar far_kv = {},
+                     bool nope = false, float q_scale = 1.0f);
 /// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256) reading segment bounds, positions and
 /// cache addresses from device memory (`meta`, `kv[k * kv_stride]`); bitwise one call per segment.
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
-                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream);
+                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream,
+                              int hd = 256, bool gated = true, bool nope = false, float q_scale = 1.0f);
 /// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256): rows row0[k] .. row0[k + 1] are segment k's,
 /// written to its caches (kc/vc or q8, far) from cell *cell0[k] on; the same bits as one call a segment.
 struct PrepSegs {
@@ -95,7 +101,8 @@ struct PrepSegs {
 };
 void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
-                          const PrepSegs& segs, void* stream, int hd = 256, bool gated = true, int64_t cap = 0);
+                          const PrepSegs& segs, void* stream, int hd = 256, bool gated = true, int64_t cap = 0,
+                          bool nope = false, float q_scale = 1.0f);
 /// The prompt chunk's form: BF16 q_full (gated, hd 256), k and v; BF16 q_out; the cache at cells cell0 + t.
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
@@ -178,9 +185,12 @@ struct DraftTree {
 };
 
 /// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 64) and depth scales.
+/// `pairs` (device, candidate_path_pair_floats(max_depth, top), or null): scratch for every candidate pair's selector
+/// dot, all computed at once; the tree is then built from them in a few microseconds instead of one block computing
+/// each node's dots as it expands it. The same tree either way, bit for bit.
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale = nullptr, const float* c_scale = nullptr);
+                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
 
 /// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
 /// in a single kernel launch.
